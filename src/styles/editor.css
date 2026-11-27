@@ -178,7 +178,7 @@ button:not(:disabled),
 #workspace[data-grid="true"] {
   background-image: radial-gradient(circle, #d9d6cf 0.85px, transparent 1px);
   background-size: 19px 19px;
-  background-position: 8px 8px;
+  background-position: var(--grid-x, 8px) var(--grid-y, 8px);
 }
 #canvas {
   position: absolute;
