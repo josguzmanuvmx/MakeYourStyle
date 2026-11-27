@@ -1,0 +1,168 @@
+---
+import {
+  ArrowDown, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpToLine, BookOpen,
+  BringToFront, Check, ChevronDown, ChevronRight, Circle, CircleHelp,
+  CloudCheck, Diamond, Download, Ellipsis, Eraser, Expand, FileImage,
+  FileJson, FilePlus2, FileUp, Grid2X2, Grid3X3, Hand, Image, Layers2,
+  LayoutGrid, Maximize, Minus, MousePointer2, Pencil, PencilLine, Plus,
+  Redo2, Settings2, Slash, Square, Type, Undo2, X
+} from '@lucide/astro';
+import '../styles/editor.css';
+
+const toolbar = [
+  {id:'hand',name:'Mover lienzo',key:'H',icon:Hand},
+  {id:'select',name:'Seleccionar',key:'V',icon:MousePointer2},
+  {id:'rectangle',name:'Rectángulo',key:'R',icon:Square},
+  {id:'diamond',name:'Rombo',key:'D',icon:Diamond},
+  {id:'ellipse',name:'Elipse',key:'O',icon:Circle},
+  {id:'arrow',name:'Flecha',key:'A',icon:ArrowRight},
+  {id:'line',name:'Línea',key:'L',icon:Minus},
+  {id:'draw',name:'Lápiz',key:'P',icon:Pencil},
+  {id:'text',name:'Texto',key:'T',icon:Type},
+  {id:'eraser',name:'Borrador',key:'E',icon:Eraser}
+];
+const palettes = [
+  {key:'stroke',label:'Color de trazo', colors:[['#292832','Carbón'],['#8151c6','Violeta'],['#df637e','Coral'],['#438bb7','Azul'],['#469878','Verde']]},
+  {key:'fill',label:'Relleno',colors:[['transparent','Sin relleno'],['#e3d7fc','Lavanda'],['#ffd6df','Rosa'],['#fff0a8','Amarillo'],['#c6eed9','Menta']]}
+];
+const order = [
+  ['front','Traer al frente',ArrowUpToLine],['forward','Adelantar',ArrowUp],
+  ['backward','Atrasar',ArrowDown],['back','Enviar al fondo',ArrowDownToLine]
+] as const;
+---
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#fbfaf7" />
+  <meta name="description" content="Trazo es una pizarra para dibujar a mano alzada, conectar ideas y crear diseños propios." />
+  <link rel="icon" href="/trazo.svg" type="image/svg+xml" />
+  <title>Mapa de ideas · Trazo</title>
+</head>
+<body>
+  <header class="app-header flex items-center justify-between">
+    <div class="flex items-center min-w-0 header-left">
+      <div class="brand flex items-center" aria-label="Trazo">
+        <img width="35" height="35" src="/trazo.svg" alt="" />
+        <span>Trazo</span>
+      </div>
+      <span class="header-divider"></span>
+      <div class="crumb-space flex items-center"><LayoutGrid size={15} /> Mi espacio</div>
+      <span class="crumb-slash">/</span>
+      <div class="anchor min-w-0">
+        <button class="doc-button flex items-center" data-menu="doc-menu" aria-expanded="false" aria-controls="doc-menu">
+          <span id="doc-title">Mapa de ideas</span><ChevronDown size={15} />
+        </button>
+        <div id="doc-menu" class="popover doc-menu" hidden>
+          <button data-action="rename"><PencilLine />Cambiar nombre</button>
+          <button data-action="new"><FilePlus2 />Nuevo lienzo</button>
+          <button data-action="import"><FileUp />Abrir archivo de Trazo</button>
+          <hr />
+          <button data-action="restore"><BookOpen />Abrir mapa de ejemplo</button>
+        </div>
+      </div>
+    </div>
+    <div class="header-actions flex items-center">
+      <span id="saved" class="save-status flex items-center" title="Guardado en este navegador"><CloudCheck size={17} /> <span>Guardado localmente</span></span>
+      <div class="anchor">
+        <button class="export-button inline-flex items-center" data-menu="export-menu" aria-expanded="false" aria-controls="export-menu"><Download size={16} stroke-width={2.2} /><span>Exportar</span><ChevronDown size={14}/></button>
+        <div class="popover right-pop" id="export-menu" hidden>
+          <div class="pop-title">Exportar como</div>
+          <button data-command="export-png"><Image/>Imagen PNG</button>
+          <button data-command="export-svg"><FileImage/>Gráfico SVG</button>
+          <button data-command="export-json"><FileJson/>Archivo de Trazo</button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="workspace" aria-label="Editor de dibujo" data-grid="true">
+    <svg id="canvas" aria-label="Lienzo de dibujo" role="application" tabindex="0" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div class="toolbar float-panel flex items-center" role="toolbar" aria-label="Herramientas de dibujo">
+      {toolbar.map(({id,name,key,icon:Icon},index)=>(
+        <>
+          {(index===2 || index===9) && <span class="tool-divider"></span>}
+          <button class="tool-btn" data-tool={id} aria-label={name} aria-pressed={id==='select'} title={name+' ('+key+')'}>
+            <Icon size={19} stroke-width={1.75}/><small aria-hidden="true">{key}</small>
+          </button>
+        </>
+      ))}
+    </div>
+    <aside id="inspector" class="inspector float-panel" aria-label="Propiedades de dibujo">
+      <button id="toggle-inspector" class="inspector-heading flex w-full items-center" aria-controls="properties" aria-expanded="true" title="Mostrar u ocultar propiedades">
+        <Settings2 size={16}/><strong>Propiedades</strong><ChevronDown size={15} class="fold-icon"/>
+      </button>
+      <div id="properties">
+        <div class="property-body">
+          {palettes.map(p=>(
+            <fieldset class="control-group">
+              <legend>{p.label}</legend>
+              <div class="swatches flex items-center">
+                {p.colors.map(([value,label],i)=><button type="button" class:list={['swatch',{clear:value==='transparent'}]} data-style={p.key} data-value={value} title={label} aria-label={p.label+' '+label} aria-pressed={i===0} style={'--swatch:'+value}></button>)}
+                <label class="custom-color" title={'Elegir '+p.label.toLowerCase()}><Plus size={13}/><input type="color" data-color={p.key} aria-label={'Elegir '+p.label.toLowerCase()} /></label>
+              </div>
+            </fieldset>
+          ))}
+          <fieldset class="control-group">
+            <legend>Grosor de trazo</legend>
+            <div class="segments flex">
+              {[1,2,4].map((n,i)=><button data-style="strokeWidth" data-value={n} aria-pressed={n===2} title={['Fino','Medio','Grueso'][i]} aria-label={'Grosor '+['fino','medio','grueso'][i]}><span class="line-sample" style={'--line-w:'+n+'px'}></span></button>)}
+            </div>
+          </fieldset>
+          <fieldset class="control-group">
+            <legend>Estilo de línea</legend>
+            <div class="segments flex">
+              {['solid','dashed','dotted'].map((s,i)=><button data-style="dash" data-value={s} aria-pressed={i===0} title={['Continua','Discontinua','Punteada'][i]} aria-label={'Línea '+['continua','discontinua','punteada'][i]}><span class="line-sample" style={'--line-style:'+s}></span></button>)}
+            </div>
+          </fieldset>
+          <div class="opacity-group">
+            <label for="opacity" class="flex items-center justify-between">Opacidad <output id="opacity-value">100%</output></label>
+            <input id="opacity" type="range" min="0" max="100" step="1" value="100" />
+          </div>
+        </div>
+        <div class="layer-controls">
+          <span>Orden de capas</span>
+          <div class="order-buttons flex">{order.map(([id,label,Icon])=><button data-command={id} title={label} aria-label={label} disabled><Icon size={16}/></button>)}</div>
+        </div>
+      </div>
+    </aside>
+    <div class="library-wrap">
+      <button class="library-button float-panel flex items-center" data-menu="library-menu" aria-expanded="false" aria-controls="library-menu" title="Biblioteca de elementos"><BookOpen size={17}/><span>Biblioteca</span></button>
+      <div class="popover library-pop right-pop" id="library-menu" hidden>
+        <div class="pop-title">Biblioteca de elementos</div>
+        <div class="library-grid" id="library-grid"></div>
+      </div>
+    </div>
+    <div class="bottom-left flex items-center">
+      <div class="bottom-group float-panel flex items-center zoom-controls">
+        <button data-command="zoom-out" aria-label="Alejar" title="Alejar"><Minus size={16}/></button>
+        <button id="zoom-value" data-command="fit" title="Ajustar al contenido">100%</button>
+        <button data-command="zoom-in" aria-label="Acercar" title="Acercar"><Plus size={16}/></button>
+        <i></i>
+        <button data-command="fit" aria-label="Ajustar al contenido" title="Ajustar al contenido"><Expand size={15}/></button>
+      </div>
+      <div class="bottom-group float-panel flex items-center">
+        <button data-command="undo" title="Deshacer (Ctrl+Z)" aria-label="Deshacer" disabled><Undo2 size={17}/></button>
+        <button data-command="redo" title="Rehacer (Ctrl+Mayús+Z)" aria-label="Rehacer" disabled><Redo2 size={17}/></button>
+      </div>
+    </div>
+    <div id="canvas-hint" class="canvas-hint"><MousePointer2 size={13}/><span>Selecciona un elemento para editarlo</span></div>
+    <div class="bottom-right flex items-center">
+      <button class="utility-btn float-panel" data-command="grid" aria-label="Alternar cuadrícula" aria-pressed="true" title="Alternar cuadrícula"><Grid3X3 size={17}/></button>
+      <button class="utility-btn float-panel" data-action="help" aria-label="Ayuda y atajos" title="Ayuda y atajos"><CircleHelp size={18}/></button>
+    </div>
+    <div id="toast" role="status" hidden></div>
+  </main>
+  <input id="import-file" type="file" accept=".json,.trazo,application/json" hidden />
+  <dialog id="app-dialog">
+    <form id="dialog-form">
+      <div class="dialog-heading flex items-center justify-between"><h2 id="dialog-title"></h2><button type="button" data-action="close-dialog" class="utility-btn" title="Cerrar" aria-label="Cerrar"><X size={18}/></button></div>
+      <p id="dialog-copy" hidden></p>
+      <label id="title-label" hidden>Nombre del lienzo<input id="title-input" maxlength="100" type="text" autocomplete="off"/></label>
+      <div class="shortcuts" hidden>{toolbar.map(({name,key,icon:Icon})=><div><Icon size={15}/><span>{name}</span><kbd>{key}</kbd></div>)}<p><kbd>Espacio</kbd> + arrastrar para mover el lienzo. Haz doble clic en un texto para editarlo.</p></div>
+      <div class="dialog-actions flex justify-end"><button type="button" data-action="close-dialog" class="quiet-btn">Cancelar</button><button type="submit" class="primary-btn" id="dialog-submit">Guardar</button></div>
+    </form>
+  </dialog>
+  <script>import '../lib/interface';</script>
+</body>
+</html>
