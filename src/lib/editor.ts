@@ -1,20 +1,38 @@
-import { initialItems, renderItem, type Item } from "./scene";
+import {
+  cornerRoundness, initialItems, isStrokePreset, renderItem, strokePadding,
+  supportsRoundness, supportsStrokePreset, type Item, type StrokePreset,
+} from "./scene";
 
 type Point = [number, number];
+type Box = { x: number; y: number; w: number; h: number };
 type Corner = "nw" | "ne" | "sw" | "se";
 type Style = Pick<Item, "stroke" | "fill" | "strokeWidth" | "opacity"> & {
   dash: string;
+  strokePreset: StrokePreset;
+  roundness: number;
 };
 type Drawing = { title: string; items: Item[] };
 type Drag =
   | { mode: "pan"; origin: Point; translation: Point }
   | { mode: "erase"; before: string }
   | {
-      mode: "move" | "resize";
+      mode: "marquee";
+      origin: Point;
+      end: Point;
+      previous: Set<string>;
+      extend: boolean;
+    }
+  | {
+      mode: "move";
       origin: Point;
       before: string;
+      positions: { item: Item; x: number; y: number }[];
+    }
+  | {
+      mode: "resize";
+      before: string;
       item: Item;
-      corner?: Corner;
+      corner: Corner;
     }
   | {
       mode: "create";
@@ -26,6 +44,7 @@ type Drag =
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const STORAGE_KEY = "trazo-document-v1";
+const CLIPBOARD_PREFIX = "Trazo clipboard v1\n";
 const tools = [
   "select",
   "hand",
@@ -57,6 +76,8 @@ const defaults: Style = {
   strokeWidth: 2,
   opacity: 1,
   dash: "solid",
+  strokePreset: "classic",
+  roundness: 0,
 };
 const corners: Corner[] = ["nw", "ne", "sw", "se"];
 const clamp = (n: number, min: number, max: number) =>
@@ -134,6 +155,12 @@ function readDrawing(raw: unknown): Drawing {
       opacity: isNumber(value.opacity, 1) ? Math.max(0, value.opacity) : 1,
     };
     ids.add(item.id);
+    if (value.locked === true) item.locked = true;
+    if (value.flipX === true) item.flipX = true;
+    if (value.flipY === true) item.flipY = true;
+    if (isStrokePreset(value.strokePreset)) item.strokePreset = value.strokePreset;
+    if (isNumber(value.roundness, 100) && value.roundness >= 0)
+      item.roundness = value.roundness;
     if (typeof value.dash === "string" && validDash.test(value.dash))
       item.dash = value.dash;
     if (typeof value.text === "string") item.text = value.text.slice(0, 30000);
@@ -169,12 +196,13 @@ function bounds(items: Item[]) {
     bottom = -Infinity;
   for (const item of items) {
     const a = ((item.rotation ?? 0) * Math.PI) / 180;
+    const padding = strokePadding(item);
     const halfW =
       (Math.abs(Math.cos(a)) * item.w + Math.abs(Math.sin(a)) * item.h) / 2 +
-      item.strokeWidth;
+      padding;
     const halfH =
       (Math.abs(Math.sin(a)) * item.w + Math.abs(Math.cos(a)) * item.h) / 2 +
-      item.strokeWidth;
+      padding;
     const cx = item.x + item.w / 2,
       cy = item.y + item.h / 2;
     left = Math.min(left, cx - halfW);
@@ -190,14 +218,18 @@ function bounds(items: Item[]) {
   };
 }
 
+function itemTransform(item: Item, mirror = false) {
+  const transform = `translate(${item.x} ${item.y}) rotate(${item.rotation || 0} ${item.w / 2} ${item.h / 2})`;
+  if (!mirror || (!item.flipX && !item.flipY)) return transform;
+  return transform + ` translate(${item.flipX ? item.w : 0} ${item.flipY ? item.h : 0}) scale(${item.flipX ? -1 : 1} ${item.flipY ? -1 : 1})`;
+}
+
 function itemGroup(item: Item, interactive: boolean) {
-  const g = svgElement("g", {
-    transform: `translate(${item.x} ${item.y}) rotate(${item.rotation || 0} ${item.w / 2} ${item.h / 2})`,
-    opacity: item.opacity,
-  });
-  g.innerHTML = renderItem(item);
+  const g = svgElement("g", { transform: itemTransform(item, true), opacity: item.opacity });
+  g.innerHTML = renderItem(item, interactive);
   if (interactive) {
     g.setAttribute("data-item", item.id);
+    if (item.locked) g.setAttribute("data-locked", "true");
     if (["arrow", "line", "draw", "connector"].includes(item.kind)) {
       const original = g.querySelector("path,polyline,line");
       if (original) {
@@ -207,6 +239,7 @@ function itemGroup(item: Item, interactive: boolean) {
           "stroke-dasharray",
           "marker-end",
           "marker-start",
+          "data-ink-sway",
         ])
           hit.removeAttribute(key);
         hit.setAttribute("stroke", "transparent");
@@ -306,20 +339,17 @@ async function fontCSSForExport() {
 export function mountEditor() {
   const svg = document.querySelector<SVGSVGElement>("#canvas")!;
   const workspace = document.querySelector<HTMLElement>("#workspace")!;
+  const toolbar = workspace.querySelector<HTMLElement>(".toolbar")!;
+  const inspector = document.querySelector<HTMLElement>("#inspector")!;
   let drawing: Drawing = { title: "Mapa de ideas", items: copy(initialItems) };
-  let grid = true;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      const value = JSON.parse(saved);
-      drawing = readDrawing(value);
-      grid = value.grid !== false;
-    }
+    if (saved) drawing = readDrawing(JSON.parse(saved));
   } catch {
     /* Start with the editable example if storage is inaccessible or corrupt. */
   }
-  let tool = "select",
-    selectedId: string | null = null;
+  let tool = "select";
+  let selectedIds = new Set<string>();
   let nextStyle: Style = { ...defaults };
   let scale = 1,
     tx = 0,
@@ -331,6 +361,7 @@ export function mountEditor() {
     activePointer: number | null = null;
   let textarea: HTMLTextAreaElement | null = null;
   let fontCSS: Promise<string> | null = null;
+  let clipboardItems: Item[] = [];
   let lastTap: { id: string; time: number; at: Point } | null = null;
   const contacts = new Map<number, Point>();
   let pinch: { distance: number; scale: number; anchor: Point } | null = null;
@@ -342,7 +373,12 @@ export function mountEditor() {
   layer.append(artwork, overlay);
   svg.replaceChildren(layer);
   svg.style.touchAction = "none";
-  const selected = () => drawing.items.find((item) => item.id === selectedId);
+  const selection = () => drawing.items.filter((item) => selectedIds.has(item.id));
+  const selected = () => selectedIds.size === 1 ? selection()[0] : undefined;
+  const editableSelection = () => selection().filter((item) => !item.locked);
+  const selectOnly = (item?: Item) => {
+    selectedIds = new Set(item ? [item.id] : []);
+  };
   const snapshot = () => JSON.stringify(drawing);
   const point = (e: { clientX: number; clientY: number }): Point => {
     const rect = svg.getBoundingClientRect();
@@ -352,7 +388,11 @@ export function mountEditor() {
   const error = (message: string) =>
     window.dispatchEvent(new CustomEvent("editor:error", { detail: message }));
   function getState() {
-    const item = selected();
+    const items = selection();
+    const editable = items.filter((item) => !item.locked);
+    const item = editable[0] ?? items[0];
+    const stroked = editable.find((item) => supportsStrokePreset(item.kind));
+    const roundable = editable.find((item) => supportsRoundness(item.kind));
     const style: Style = item
       ? {
           stroke: item.stroke,
@@ -360,6 +400,8 @@ export function mountEditor() {
           strokeWidth: item.strokeWidth,
           opacity: item.opacity,
           dash: item.dash || "solid",
+          strokePreset: stroked?.strokePreset ?? "classic",
+          roundness: roundable ? cornerRoundness(roundable) : 0,
         }
       : { ...nextStyle };
     return {
@@ -369,15 +411,17 @@ export function mountEditor() {
       canUndo: !!undo.length,
       canRedo: !!redo.length,
       title: drawing.title,
-      selected: item ? copy(item) : null,
-      grid,
+      selectedCount: items.length,
+      editableCount: editable.length,
+      canSetStrokePreset: !items.length || Boolean(stroked),
+      canSetRoundness: !items.length || Boolean(roundable),
+      editsText: items.length === 1 && item?.text !== undefined,
       saved: !saveWarning,
       count: drawing.items.length,
     };
   }
   function announce() {
     svg.dataset.tool = tool;
-    workspace.dataset.grid = String(grid);
     window.dispatchEvent(
       new CustomEvent("editor:change", { detail: getState() }),
     );
@@ -386,7 +430,7 @@ export function mountEditor() {
     try {
       localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({ version: 1, grid, ...drawing }),
+        JSON.stringify({ version: 1, ...drawing }),
       );
       saveWarning = false;
     } catch {
@@ -409,31 +453,70 @@ export function mountEditor() {
   }
   function applyCamera() {
     layer.setAttribute("transform", `translate(${tx} ${ty}) scale(${scale})`);
-    workspace.style.setProperty("--grid-x", `${tx}px`);
-    workspace.style.setProperty("--grid-y", `${ty}px`);
+  }
+  function marqueeBox(gesture: Extract<Drag, { mode: "marquee" }>): Box | null {
+    const [x, y] = gesture.origin;
+    const [ex, ey] = gesture.end;
+    if (distance(gesture.origin, gesture.end) * scale < 4) return null;
+    return {
+      x: Math.min(x, ex),
+      y: Math.min(y, ey),
+      w: Math.abs(ex - x),
+      h: Math.abs(ey - y),
+    };
+  }
+  function updateMarquee(gesture: Extract<Drag, { mode: "marquee" }>, end: Point) {
+    gesture.end = end;
+    const box = marqueeBox(gesture);
+    selectedIds = new Set(gesture.extend ? gesture.previous : []);
+    if (box) {
+      lastTap = null;
+      for (const item of drawing.items) {
+        if (item.locked) continue;
+        const area = bounds([item]);
+        if (
+          area.x >= box.x && area.y >= box.y &&
+          area.x + area.w <= box.x + box.w &&
+          area.y + area.h <= box.y + box.h
+        ) selectedIds.add(item.id);
+      }
+    }
+    drawSelection();
   }
   function drawSelection() {
-    const item = selected();
     overlay.replaceChildren();
-    if (!item || textarea) return;
-    const group = svgElement("g", {
-      transform: `translate(${item.x} ${item.y}) rotate(${item.rotation || 0} ${item.w / 2} ${item.h / 2})`,
-    });
+    if (textarea) return;
+    const items = selection();
     const m = 5 / scale,
       size = 7 / scale;
-    group.append(
-      svgElement("rect", {
-        x: -m,
-        y: -m,
-        width: item.w + 2 * m,
-        height: item.h + 2 * m,
+    if (items.length > 1) {
+      const box = bounds(items);
+      overlay.append(svgElement("rect", {
+        x: box.x - m, y: box.y - m,
+        width: box.w + 2 * m, height: box.h + 2 * m,
+        class: "selection-group",
+      }));
+    }
+    for (const item of items) {
+      const group = svgElement("g", { transform: itemTransform(item) });
+      group.append(svgElement("rect", {
+        x: -m, y: -m,
+        width: item.w + 2 * m, height: item.h + 2 * m,
         rx: 1.5 / scale,
-        fill: "none",
-        stroke: "#8060de",
-        "stroke-width": 1.4 / scale,
-        "pointer-events": "none",
-      }),
-    );
+        class: "selection-outline",
+        "data-locked": String(Boolean(item.locked)),
+      }));
+      if (items.length === 1 && !item.locked) addResizeHandles(group, item, m, size);
+      overlay.append(group);
+    }
+    if (drag?.mode === "marquee") {
+      const box = marqueeBox(drag);
+      if (box) overlay.append(svgElement("rect", {
+        x: box.x, y: box.y, width: box.w, height: box.h, class: "marquee",
+      }));
+    }
+  }
+  function addResizeHandles(group: SVGElement, item: Item, m: number, size: number) {
     for (const corner of corners) {
       const x = corner.endsWith("e") ? item.w + m : -m,
         y = corner.startsWith("s") ? item.h + m : -m;
@@ -463,7 +546,6 @@ export function mountEditor() {
         }),
       );
     }
-    overlay.append(group);
   }
   function render() {
     if (frame) cancelAnimationFrame(frame);
@@ -481,11 +563,10 @@ export function mountEditor() {
     const width = svg.clientWidth,
       height = svg.clientHeight;
     if (!width || !height) return;
-    const mobile = width <= 760;
-    const left = mobile ? 12 : 264,
-      right = mobile ? 12 : 26;
-    const top = mobile ? 75 : 85,
-      bottom = mobile ? 76 : 62;
+    const left = 14;
+    const right = width > 880 && !inspector.hidden ? inspector.offsetWidth + 30 : 14;
+    const top = toolbar.offsetTop + toolbar.offsetHeight + 16;
+    const bottom = 58;
     const area =
       initial &&
       drawing.items.length === initialItems.length &&
@@ -524,7 +605,18 @@ export function mountEditor() {
     if (!tools.includes(value)) return;
     textarea?.blur();
     tool = value;
-    if (tool !== "select") selectedId = null;
+    if (tool !== "select") selectOnly();
+    drawSelection();
+    announce();
+  }
+  function selectForContext(itemId?: string | null) {
+    if (drag) cancelDrag();
+    textarea?.blur();
+    if (itemId !== undefined && (!itemId || !selectedIds.has(itemId))) {
+      selectOnly(drawing.items.find((item) => item.id === itemId));
+    }
+    if (selectedIds.size) tool = "select";
+    lastTap = null;
     drawSelection();
     announce();
   }
@@ -546,11 +638,19 @@ export function mountEditor() {
       patch.opacity = clamp(Number(value), 0, 1);
     else if (property === "strokeWidth" && Number.isFinite(Number(value)))
       patch.strokeWidth = clamp(Number(value), 0.2, 64);
+    else if (property === "strokePreset" && isStrokePreset(value))
+      patch.strokePreset = value;
+    else if (property === "roundness" && typeof value === "number" && Number.isFinite(value))
+      patch.roundness = clamp(value, 0, 100);
     else return;
-    const before = snapshot(),
-      item = selected();
+    const items = editableSelection().filter((item) =>
+      (property !== "roundness" || supportsRoundness(item.kind)) &&
+      (property !== "strokePreset" || supportsStrokePreset(item.kind)),
+    );
+    if (selectedIds.size && !items.length) return;
+    const before = snapshot();
     nextStyle = { ...nextStyle, ...patch };
-    if (item) Object.assign(item, patch);
+    for (const item of items) Object.assign(item, patch);
     render();
     record(before);
   }
@@ -563,12 +663,13 @@ export function mountEditor() {
     return { id: uid(), kind, x: p[0], y: p[1], w: 1, h: 1, ...nextStyle };
   }
   function editText(item: Item, fresh: boolean) {
+    if (item.locked) return;
     textarea?.blur();
     const before = snapshot(),
       input = document.createElement("textarea"),
       rect = svg.getBoundingClientRect();
     const fontSize = item.fontSize || (item.kind === "title" ? 54 : 29);
-    selectedId = fresh ? null : item.id;
+    selectOnly(fresh ? undefined : item);
     tool = "select";
     textarea = input;
     input.value = item.text ?? "";
@@ -642,10 +743,10 @@ export function mountEditor() {
           if (item.kind === "text")
             Object.assign(item, textSize(value, item.fontSize || fontSize));
           if (fresh) drawing.items.push(item);
-          selectedId = item.id;
+          selectOnly(item);
         } else if (!cancelled && !fresh && item.kind === "text") {
           drawing.items = drawing.items.filter((el) => el.id !== item.id);
-          selectedId = null;
+          selectOnly();
         }
         render();
         record(before);
@@ -735,59 +836,142 @@ export function mountEditor() {
   }
   function restore(value: string) {
     drawing = JSON.parse(value);
-    selectedId = null;
+    selectOnly();
     render();
     save();
     announce();
   }
   function cancelDrag() {
-    if (drag && drag.mode !== "pan") {
-      drawing = JSON.parse(drag.before);
-      if (!selected()) selectedId = null;
-      render();
-    }
+    const gesture = drag;
     drag = null;
     activePointer = null;
+    if (gesture?.mode === "marquee") {
+      selectedIds = gesture.previous;
+      drawSelection();
+    } else if (gesture && gesture.mode !== "pan") {
+      drawing = JSON.parse(gesture.before);
+      render();
+    }
     announce();
   }
   function erase(id: string | null | undefined) {
     if (!id) return;
-    const index = drawing.items.findIndex((item) => item.id === id);
+    const index = drawing.items.findIndex((item) => item.id === id && !item.locked);
     if (index < 0) return;
     drawing.items.splice(index, 1);
     render();
   }
   function runSelection(name: string) {
-    const item = selected();
-    if (!item) return;
-    const before = snapshot(),
-      i = drawing.items.indexOf(item);
-    if (name === "delete") {
-      drawing.items.splice(i, 1);
-      selectedId = null;
-    } else if (name === "duplicate") {
-      const other = {
-        ...copy(item),
-        id: uid(),
-        x: item.x + 18,
-        y: item.y + 18,
-      };
-      drawing.items.splice(i + 1, 0, other);
-      selectedId = other.id;
-    } else {
-      const last = drawing.items.length - 1;
-      const destinations: Record<string, number> = {
-        front: last,
-        back: 0,
-        forward: Math.min(last, i + 1),
-        backward: Math.max(0, i - 1),
-      };
-      if (!(name in destinations)) return;
-      drawing.items.splice(i, 1);
-      drawing.items.splice(destinations[name], 0, item);
+    const items = selection();
+    if (!items.length) return;
+    const before = snapshot();
+    if (name === "toggle-lock") {
+      const lock = items.some((item) => !item.locked);
+      for (const item of items) {
+        if (lock) item.locked = true;
+        else delete item.locked;
+      }
+      render();
+      record(before);
+      return;
     }
+    const editable = (item: Item) => selectedIds.has(item.id) && !item.locked;
+    if (name === "delete") {
+      drawing.items = drawing.items.filter((item) => {
+        if (!editable(item)) return true;
+        selectedIds.delete(item.id);
+        return false;
+      });
+    } else if (name === "duplicate") {
+      const duplicates = new Set<string>();
+      drawing.items = drawing.items.flatMap((item) => {
+        if (!editable(item)) return [item];
+        const other = { ...copy(item), id: uid(), x: item.x + 18, y: item.y + 18 };
+        duplicates.add(other.id);
+        return [item, other];
+      });
+      if (duplicates.size) selectedIds = duplicates;
+    } else if (name === "flip-x" || name === "flip-y") {
+      const moving = items.filter(editable);
+      if (!moving.length) return;
+      const area = bounds(moving);
+      for (const item of moving) {
+        if (name === "flip-x") {
+          item.x = 2 * area.x + area.w - item.x - item.w;
+          if (item.flipX) delete item.flipX;
+          else item.flipX = true;
+        } else {
+          item.y = 2 * area.y + area.h - item.y - item.h;
+          if (item.flipY) delete item.flipY;
+          else item.flipY = true;
+        }
+        if (item.rotation) item.rotation = -item.rotation;
+      }
+    } else if (name === "front" || name === "back") {
+      const moving = drawing.items.filter(editable);
+      const stationary = drawing.items.filter((item) => !editable(item));
+      drawing.items = name === "front" ? [...stationary, ...moving] : [...moving, ...stationary];
+    } else if (name === "forward" || name === "backward") {
+      const stack = drawing.items;
+      const direction = name === "forward" ? 1 : -1;
+      for (let i = direction === 1 ? stack.length - 2 : 1; i >= 0 && i < stack.length; i -= direction) {
+        const adjacent = i + direction;
+        if (editable(stack[i]) && !editable(stack[adjacent])) {
+          [stack[i], stack[adjacent]] = [stack[adjacent], stack[i]];
+        }
+      }
+    } else return;
     render();
     record(before);
+  }
+  function copySelection(cut: boolean) {
+    const items = cut ? editableSelection() : selection();
+    if (!items.length) return null;
+    clipboardItems = copy(items);
+    if (cut) runSelection("delete");
+    return CLIPBOARD_PREFIX + JSON.stringify({ items: clipboardItems });
+  }
+  function pasteSelection(text: string, position?: Point) {
+    let items = clipboardItems;
+    if (text.startsWith(CLIPBOARD_PREFIX)) {
+      try {
+        if (text.length > 16 * 1024 * 1024) return false;
+        items = readDrawing(JSON.parse(text.slice(CLIPBOARD_PREFIX.length))).items;
+      } catch {
+        return false;
+      }
+    }
+    if (!items.length) return false;
+    const before = snapshot();
+    const area = bounds(items);
+    const dx = position ? position[0] - (area.x + area.w / 2) : 18;
+    const dy = position ? position[1] - (area.y + area.h / 2) : 18;
+    const pasted = copy(items);
+    for (const item of pasted) {
+      item.id = uid();
+      item.x += dx;
+      item.y += dy;
+      delete item.locked;
+    }
+    drawing.items.push(...pasted);
+    selectedIds = new Set(pasted.map((item) => item.id));
+    tool = "select";
+    render();
+    record(before);
+    return true;
+  }
+  async function pasteFromClipboard(position?: Point) {
+    if (clipboardItems.length) {
+      pasteSelection("", position);
+      return;
+    }
+    let text = "";
+    try {
+      text = await navigator.clipboard?.readText() ?? "";
+    } catch {
+      // El navegador puede restringir el acceso desde una vista integrada.
+    }
+    if (!pasteSelection(text, position)) error("Copia elementos de Trazo para pegarlos.");
   }
   async function exportDrawing(format: string) {
     const saved = copy(drawing);
@@ -868,7 +1052,7 @@ export function mountEditor() {
     cancelDrag();
     const before = snapshot();
     drawing = incoming;
-    selectedId = null;
+    selectOnly();
     tool = "select";
     render();
     fit();
@@ -877,8 +1061,7 @@ export function mountEditor() {
   function addItem(template: Item) {
     textarea?.blur();
     const before = snapshot();
-    const left = svg.clientWidth > 760 ? 245 : 0;
-    const center = world([(svg.clientWidth + left) / 2, svg.clientHeight / 2]);
+    const center = world([svg.clientWidth / 2, svg.clientHeight / 2]);
     const item = {
       ...copy(template),
       id: uid(),
@@ -886,22 +1069,18 @@ export function mountEditor() {
       y: center[1] - template.h / 2,
     };
     drawing.items.push(item);
-    selectedId = item.id;
+    selectOnly(item);
     tool = "select";
     render();
     record(before);
   }
-  function command(name: string) {
+  function command(name: string, clientPosition?: Point) {
     textarea?.blur();
-    if (name === "grid") {
-      grid = !grid;
-      save();
-      announce();
-    } else if (name === "fit") fit();
+    if (drag) cancelDrag();
+    if (name === "fit") fit();
     else if (name === "zoom-in" || name === "zoom-out") {
-      const left = svg.clientWidth > 760 ? 245 : 0;
       zoomAt(scale * (name === "zoom-in" ? 1.25 : 0.8), [
-        (svg.clientWidth + left) / 2,
+        svg.clientWidth / 2,
         svg.clientHeight / 2,
       ]);
     } else if (name === "undo" || name === "redo") {
@@ -918,11 +1097,19 @@ export function mountEditor() {
         name === "new"
           ? { title: "Sin título", items: [] }
           : { title: "Mapa de ideas", items: copy(initialItems) };
-      selectedId = null;
+      selectOnly();
       tool = "select";
       render();
       fit(true);
       record(before);
+    } else if (name === "copy" || name === "cut") {
+      const text = copySelection(name === "cut");
+      if (text) void navigator.clipboard?.writeText(text).catch(() => {});
+    } else if (name === "paste") {
+      const position = clientPosition ? world(point({
+        clientX: clientPosition[0], clientY: clientPosition[1],
+      })) : undefined;
+      void pasteFromClipboard(position);
     } else if (["export-json", "export-svg", "export-png"].includes(name)) {
       void exportDrawing(name.slice(7)).catch(() =>
         error("No se pudo exportar el dibujo. Vuelve a intentarlo."),
@@ -974,23 +1161,22 @@ export function mountEditor() {
     }
     if (tool === "select") {
       const resizeItem = corner && selected();
-      if (resizeItem && corner) {
+      if (resizeItem && !resizeItem.locked && corner) {
         drag = {
           mode: "resize",
-          origin: p,
           before: snapshot(),
           item: copy(resizeItem),
           corner,
         };
         return;
       }
-      selectedId = hit?.id || null;
       if (
+        !e.shiftKey &&
         lastTap &&
         lastTap.id === (hit?.id || "") &&
         performance.now() - lastTap.time < 450 &&
         distance(at, lastTap.at) < 12 &&
-        (!hit || hit.text !== undefined)
+        (!hit || (!hit.locked && hit.text !== undefined))
       ) {
         e.preventDefault();
         lastTap = null;
@@ -999,9 +1185,22 @@ export function mountEditor() {
         editText(item, !hit);
         return;
       }
-      lastTap = { id: hit?.id || "", time: performance.now(), at };
-      if (hit)
-        drag = { mode: "move", origin: p, before: snapshot(), item: copy(hit) };
+      lastTap = e.shiftKey ? null : { id: hit?.id || "", time: performance.now(), at };
+      if (!hit) {
+        drag = { mode: "marquee", origin: p, end: p, previous: selectedIds, extend: e.shiftKey };
+        updateMarquee(drag, p);
+      } else if (e.shiftKey) {
+        if (selectedIds.has(hit.id)) selectedIds.delete(hit.id);
+        else selectedIds.add(hit.id);
+      } else {
+        if (!selectedIds.has(hit.id)) selectOnly(hit);
+        if (!hit.locked) {
+          drag = {
+            mode: "move", origin: p, before: snapshot(),
+            positions: editableSelection().map((item) => ({ item, x: item.x, y: item.y })),
+          };
+        }
+      }
       drawSelection();
       announce();
       return;
@@ -1065,13 +1264,19 @@ export function mountEditor() {
         p[1] = drag.origin[1] + length * Math.sin(angle);
       }
       updateShape(drag, p);
+    } else if (drag.mode === "marquee") {
+      updateMarquee(drag, p);
+      return;
+    } else if (drag.mode === "move") {
+      const dx = p[0] - drag.origin[0], dy = p[1] - drag.origin[1];
+      for (const { item, x, y } of drag.positions) {
+        item.x = x + dx;
+        item.y = y + dy;
+      }
     } else {
       const item = selected();
       if (!item) return;
-      if (drag.mode === "move") {
-        item.x = drag.item.x + p[0] - drag.origin[0];
-        item.y = drag.item.y + p[1] - drag.origin[1];
-      } else resize(item, drag.item, p, drag.corner!, e.shiftKey);
+      resize(item, drag.item, p, drag.corner, e.shiftKey);
     }
     repaint();
   });
@@ -1096,6 +1301,11 @@ export function mountEditor() {
       svg.style.cursor = space ? "grab" : "";
       return;
     }
+    if (d.mode === "marquee") {
+      updateMarquee(d, world(point(e)));
+      announce();
+      return;
+    }
     if (d.mode === "create") {
       const item = d.item;
       if (item.w < 4 / scale && item.h < 4 / scale) {
@@ -1117,7 +1327,7 @@ export function mountEditor() {
         }
       }
       if (item.kind !== "draw") {
-        selectedId = item.id;
+        selectOnly(item);
         tool = "select";
       }
     }
@@ -1164,6 +1374,24 @@ export function mountEditor() {
     t: "text",
     e: "eraser",
   };
+  function isTextTarget(target: EventTarget | null) {
+    return (target as Element)?.closest?.("input,textarea,select,[contenteditable=true]");
+  }
+  for (const action of ["copy", "cut", "paste"] as const) {
+    window.addEventListener(action, (event) => {
+      if (isTextTarget(event.target) || document.querySelector("dialog[open]") || drag || pinch) return;
+      const data = event.clipboardData;
+      if (!data) return;
+      if (action === "paste") {
+        if (pasteSelection(data.getData("text/plain"))) event.preventDefault();
+      } else {
+        const text = copySelection(action === "cut");
+        if (!text) return;
+        data.setData("text/plain", text);
+        event.preventDefault();
+      }
+    });
+  }
   window.addEventListener("keydown", (e) => {
     if (
       (e.target as Element)?.closest?.(
@@ -1177,7 +1405,7 @@ export function mountEditor() {
       mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape") {
       cancelDrag();
-      selectedId = null;
+      selectOnly();
       setTool("select");
       return;
     }
@@ -1189,24 +1417,29 @@ export function mountEditor() {
     else if (mod && key === "s") command("export-json");
     else if (mod || e.altKey) recognized = false;
     else if (key === "delete" || key === "backspace") command("delete");
-    else if (key === "enter" && selected()?.text !== undefined)
-      editText(selected()!, false);
+    else if (
+      key === "enter" && selected()?.text !== undefined &&
+      !(e.target as Element)?.closest?.("button,a")
+    ) {
+      const item = selected()!;
+      if (!item.locked) editText(item, false);
+    }
     else if (key === " " && !(e.target as Element)?.closest?.("button,a")) {
       space = true;
       svg.style.cursor = "grab";
     } else if (key === "+" || key === "=") command("zoom-in");
     else if (key === "-") command("zoom-out");
-    else if (key === "g") command("grid");
     else if (key === "f") command("fit");
     else if (key in shortcut) setTool(shortcut[key]);
-    else if (key.startsWith("arrow") && selected()) {
+    else if (key.startsWith("arrow") && selectedIds.size) {
       const before = snapshot(),
-        item = selected()!,
         step = e.shiftKey ? 10 : 1;
-      if (key === "arrowleft") item.x -= step;
-      else if (key === "arrowright") item.x += step;
-      else if (key === "arrowup") item.y -= step;
-      else if (key === "arrowdown") item.y += step;
+      for (const item of editableSelection()) {
+        if (key === "arrowleft") item.x -= step;
+        else if (key === "arrowright") item.x += step;
+        else if (key === "arrowup") item.y -= step;
+        else if (key === "arrowdown") item.y += step;
+      }
       render();
       record(before);
     } else recognized = false;
@@ -1239,6 +1472,7 @@ export function mountEditor() {
   announce();
   return {
     setTool,
+    selectForContext,
     setStyle,
     command,
     setTitle,

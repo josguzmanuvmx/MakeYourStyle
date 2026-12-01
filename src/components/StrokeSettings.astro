@@ -1,0 +1,40 @@
+---
+import { renderItem, strokePresets } from '../lib/scene';
+
+interface Props {
+  idPrefix: string;
+}
+const { idPrefix } = Astro.props;
+const radiusId = idPrefix + '-roundness';
+---
+<fieldset class="control-group" data-stroke-presets>
+  <legend>Estilo del trazo</legend>
+  <div class="preset-options">
+    {strokePresets.map(({ id, label }) => (
+      <button type="button" data-style="strokePreset" data-value={id} aria-pressed={id === 'classic'}>
+        <svg viewBox="0 0 48 18" aria-hidden="true" set:html={renderItem({
+          id,
+          kind: 'draw',
+          x: 0,
+          y: 0,
+          w: 48,
+          h: 18,
+          stroke: '#3c3350',
+          fill: 'none',
+          strokeWidth: 2.25,
+          strokePreset: id,
+          opacity: 1,
+          points: id === 'architect'
+            ? [[5, 12], [17, 5], [30, 12], [43, 7]]
+            : [[5, 12], [12, 6], [18, 5], [25, 9], [32, 13], [39, 11], [43, 7]],
+        })} />
+        <span>{label}</span>
+      </button>
+    ))}
+  </div>
+  <button type="button" class="stroke-motion" data-toggle-stroke-motion aria-pressed="false">Animar trazos</button>
+</fieldset>
+<div class="range-group" data-roundness-control>
+  <label for={radiusId} class="flex items-center justify-between">Redondeado <output for={radiusId}>0%</output></label>
+  <input type="range" class="style-range" data-roundness id={radiusId} min="0" max="100" step="1" value="0" />
+</div>

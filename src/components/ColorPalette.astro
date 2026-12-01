@@ -1,0 +1,29 @@
+---
+import { Plus } from '@lucide/astro';
+
+interface Props {
+  palette: { key: string; label: string; colors: string[][] };
+}
+const { palette } = Astro.props;
+---
+<fieldset class="control-group">
+  <legend>{palette.label}</legend>
+  <div class="swatches flex items-center">
+    {palette.colors.map(([value, label], index) => (
+      <button
+        type="button"
+        class:list={['swatch', { clear: value === 'transparent' }]}
+        data-style={palette.key}
+        data-value={value}
+        title={label}
+        aria-label={palette.label + ' ' + label}
+        aria-pressed={index === 0}
+        style={'--swatch:' + value}
+      ></button>
+    ))}
+    <label class="custom-color" title={'Elegir ' + palette.label.toLowerCase()}>
+      <Plus size={13} />
+      <input type="color" data-color={palette.key} aria-label={'Elegir ' + palette.label.toLowerCase()} />
+    </label>
+  </div>
+</fieldset>
